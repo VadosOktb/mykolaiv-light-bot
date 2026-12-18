@@ -84,10 +84,17 @@ STATUS_LABELS = {
     "POSSIBLE_OFF": ("⚪️", "Отключение возможно"),
 }
 
+STATUS_PRIORITY = {
+    "ON": 0,
+    "POSSIBLE_OFF": 1,
+    "POSSIBLE_ON": 2,
+    "OFF": 3,
+    "CURRENT_OFF": 4,
+}
+
 last_schedule_hash = None
 cached_schedule_data = None
 sent_15min_alerts: set[str] = set()
-debug_logged = False
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -178,9 +185,9 @@ def map_api_status(item: dict | str) -> str:
         return "OFF"
     if st in ("ACTIVE_OFF", "EMERGENCY", "CURRENT", "CURRENT_OFF", "ACTUAL_OFF", "3"):
         return "CURRENT_OFF"
-    if st in ("PROBABLY_ON", "POSSIBLE_ON", "SWITCHING", "2"):
+    if st in ("PROBABLY_OFF", "PROBABLY_ON", "POSSIBLE_ON", "SWITCHING", "2"):
         return "POSSIBLE_ON"
-    if st in ("PROBABLE_OFF", "POSSIBLE_OFF", "MAYBE", "POSSIBLE", "PROBABLE", "4", "5"):
+    if st in ("POSSIBLE_OUTAGE", "PROBABLE_OFF", "POSSIBLE_OFF", "MAYBE", "POSSIBLE", "PROBABLE", "4", "5"):
         return "POSSIBLE_OFF"
 
     if st:
@@ -230,10 +237,13 @@ def build_full_day_timeline(
             if q_id is not None and int(q_id) == int(target_queue_id):
                 ts_id = item.get("time_series_id")
                 if ts_id is not None and 1 <= int(ts_id) <= 48:
-                    slot_status[int(ts_id)] = map_api_status(item)
+                    idx = int(ts_id)
+                    new_st = map_api_status(item)
+                    if STATUS_PRIORITY.get(new_st, 0) > STATUS_PRIORITY.get(slot_status[idx], 0):
+                        slot_status[idx] = new_st
 
     has_explicit_probable = any(
-        st in ("PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF") for st in slot_status.values()
+        st in ("POSSIBLE_ON", "POSSIBLE_OFF") for st in slot_status.values()
     )
     if not has_explicit_probable:
         original = dict(slot_status)
@@ -302,7 +312,6 @@ async def fetch_schedule_data() -> dict | None:
 
 
 def parse_schedules(data: dict, user_queue: str) -> list[dict]:
-    global debug_logged
     queues_list = data.get("queues", [])
     times_list = data.get("times", [])
     active_raw = data.get("active", [])
@@ -316,11 +325,6 @@ def parse_schedules(data: dict, user_queue: str) -> list[dict]:
         queues_list = queues_list.get("data", [])
     if isinstance(times_list, dict):
         times_list = times_list.get("data", [])
-
-    if not debug_logged:
-        debug_logged = True
-        logger.info(f"RAW_ACTIVE: {str(active_list)[:800]}")
-        logger.info(f"RAW_QUEUES: {str(queues_list)[:400]}")
 
     time_map = {}
     for t in times_list:
@@ -413,7 +417,7 @@ def format_day_schedule(
 
     for start, end, st in timeline:
         emoji, label = STATUS_LABELS.get(st, ("🟢", "Есть свет"))
-        if st in ("PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF"):
+        if st in ("POSSIBLE_ON", "POSSIBLE_OFF"):
             dur_str = ""
         else:
             dur = calc_duration_short(start, end)
@@ -470,7 +474,7 @@ def build_status_card(parsed_days: list[dict], user_queue: str) -> tuple[str, In
     c_start, c_end, c_st = timeline[current_idx]
 
     until_time = c_end
-    if c_st in ("ON", "PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF"):
+    if c_st in ("ON", "POSSIBLE_ON", "POSSIBLE_OFF"):
         for j in range(current_idx + 1, len(timeline)):
             n_start, n_end, n_st = timeline[j]
             if n_st in ("OFF", "CURRENT_OFF"):
@@ -487,7 +491,7 @@ def build_status_card(parsed_days: list[dict], user_queue: str) -> tuple[str, In
 
     if c_st == "ON":
         status_line = f"🟢 <b>{user_queue}:</b> Электроснабжение есть до {until_time}"
-    elif c_st in ("PROBABLE", "POSSIBLE_ON"):
+    elif c_st == "POSSIBLE_ON":
         status_line = f"🟡 <b>{user_queue}:</b> Электроснабжение возможно до {until_time}"
     elif c_st == "POSSIBLE_OFF":
         status_line = f"⚪️ <b>{user_queue}:</b> Отключение возможно до {until_time}"
@@ -825,7 +829,6 @@ async def check_power_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if current_hash != last_schedule_hash:
         if last_schedule_hash is None:
             last_schedule_hash = current_hash
-            parse_schedules(data, DEFAULT_QUEUE)
             logger.info("Начальный график успешно загружен и сохранён.")
             return
 
