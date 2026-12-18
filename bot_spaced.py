@@ -419,7 +419,7 @@ def format_day_schedule(
     for start, end, st in timeline:
         emoji, label = STATUS_LABELS.get(st, ("🟢", "Есть свет"))
         if st == "POSSIBLE_OFF":
-            rows.append(f"{emoji} <code>{start}–{end}</code> • Откл. возможно")
+            rows.append(f"{emoji} <code>{start}–{end}</code> • Откл.возможно")
         elif st == "POSSIBLE_ON":
             rows.append(f"{emoji} <code>{start}–{end}</code>")
         else:
@@ -440,7 +440,7 @@ def format_day_schedule(
             if n_start == "00:00" and n_st == last_st:
                 rows.append(f"   ↳ <i>до {n_end} завтра</i>")
 
-    lines.extend(rows)
+    lines.append("\n\n".join(rows))
     lines.append("")
 
     if off_mins > 0:
