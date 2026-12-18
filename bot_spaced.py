@@ -158,13 +158,32 @@ def slot_id_to_range(slot_id: int) -> tuple[str, str]:
 
 def map_api_status(raw_type: str) -> str:
     st = str(raw_type or "").upper().strip()
-    if st in ("OFF", "DISCONNECTED", "PLANNED_OFF", "1"):
-        return "OFF"
-    if st in ("ACTIVE_OFF", "EMERGENCY", "CURRENT", "ACTUAL_OFF", "3"):
-        return "CURRENT_OFF"
-    if st in ("PROBABLE_OFF", "MAYBE", "POSSIBLE", "POSSIBLE_ON", "PROBABLY_ON", "SWITCHING", "2") or "PROB" in st or "POSS" in st:
+    if not st or st in ("ON", "CONNECTED", "LIGHT", "0"):
+        return "ON"
+    if (
+        st in ("PROBABLE_OFF", "MAYBE", "POSSIBLE", "POSSIBLE_ON", "PROBABLY_ON", "SWITCHING", "2")
+        or "PROB" in st
+        or "POSS" in st
+        or "MAYBE" in st
+    ):
         return "PROBABLE"
-    return "ON"
+    if (
+        st in ("OFF", "OUTAGE", "DISCONNECTED", "PLANNED_OFF", "SCHEDULED", "1")
+        or "OUTAGE" in st
+        or "OFF" in st
+        or "DISCONN" in st
+    ):
+        return "OFF"
+    if (
+        st in ("ACTIVE_OFF", "EMERGENCY", "CURRENT", "ACTUAL_OFF", "3")
+        or "EMERG" in st
+        or "ACTUAL" in st
+        or "CURR" in st
+    ):
+        return "CURRENT_OFF"
+
+    logger.warning(f"Неизвестный статус из API: {raw_type!r}")
+    return "OFF"
 
 
 def resolve_queue_id(queues_list: list, series: list, user_queue: str) -> int | None:
@@ -275,6 +294,9 @@ async def fetch_schedule_data() -> dict | None:
         return cached_schedule_data
 
 
+
+
+
 def parse_schedules(data: dict, user_queue: str) -> list[dict]:
     queues_list = data.get("queues", [])
     times_list = data.get("times", [])
@@ -330,6 +352,22 @@ def parse_schedules(data: dict, user_queue: str) -> list[dict]:
 
     parsed_days.sort(key=lambda x: x["date_obj"] or datetime.min.replace(tzinfo=kyiv_tz))
     return parsed_days
+
+
+def get_today_and_tomorrow(parsed_days: list[dict]) -> tuple[dict | None, dict | None]:
+    now_kyiv = get_kyiv_now()
+    today_str = now_kyiv.strftime("%d.%m.%Y")
+    tomorrow_str = (now_kyiv + timedelta(days=1)).strftime("%d.%m.%Y")
+
+    today_data = next((d for d in parsed_days if d.get("date_str") == today_str), None)
+    tomorrow_data = next((d for d in parsed_days if d.get("date_str") == tomorrow_str), None)
+
+    if not today_data and parsed_days:
+        today_data = parsed_days[0]
+    return today_data, tomorrow_data
+
+
+def format_minutes(total_mins: int) -> str:
 
 
 def format_minutes(total_mins: int) -> str:
@@ -551,7 +589,8 @@ async def cmd_tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     parsed_days = parse_schedules(data, queue)
-    if len(parsed_days) < 2:
+    _, tomorrow_data = get_today_and_tomorrow(parsed_days)
+    if not tomorrow_data:
         await update.message.reply_text(
             f"📆 График на завтра для очереди <b>{queue}</b> ещё не опубликован.",
             reply_markup=keyboard,
@@ -559,8 +598,7 @@ async def cmd_tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    msg = format_day_schedule(parsed_days[1], queue, "📆 Завтра")
-    await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
+    msg = format_day_schedule(tomorrow_data, queue, "📆 Завтра")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
