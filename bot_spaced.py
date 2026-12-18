@@ -87,6 +87,7 @@ STATUS_LABELS = {
 last_schedule_hash = None
 cached_schedule_data = None
 sent_15min_alerts: set[str] = set()
+debug_logged = False
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -158,7 +159,6 @@ def slot_id_to_range(slot_id: int) -> tuple[str, str]:
 
 
 def map_api_status(item: dict | str) -> str:
-    # Если передан словарь слота целиком — проверяем все возможные ключи
     if isinstance(item, dict):
         raw_type = (
             item.get("type")
@@ -190,9 +190,11 @@ def map_api_status(item: dict | str) -> str:
 
 def resolve_queue_id(queues_list: list, series: list, user_queue: str) -> int | None:
     for q in queues_list:
-        if isinstance(q, dict) and str(q.get("name", "")).strip() == user_queue:
-            if q.get("id") is not None:
-                return int(q["id"])
+        if isinstance(q, dict):
+            q_name = str(q.get("name", "")).strip()
+            if q_name == user_queue or user_queue in q_name:
+                if q.get("id") is not None:
+                    return int(q["id"])
 
     unique_ids = sorted({
         int(item["outage_queue_id"])
@@ -224,12 +226,15 @@ def build_full_day_timeline(
         for item in series:
             if not isinstance(item, dict):
                 continue
-            if item.get("outage_queue_id") == target_queue_id:
+            q_id = item.get("outage_queue_id")
+            if q_id is not None and int(q_id) == int(target_queue_id):
                 ts_id = item.get("time_series_id")
-                if isinstance(ts_id, int) and 1 <= ts_id <= 48:
-                    slot_status[ts_id] = map_api_status(item)
+                if ts_id is not None and 1 <= int(ts_id) <= 48:
+                    slot_status[int(ts_id)] = map_api_status(item)
 
-    has_explicit_probable = any(st == "PROBABLE" for st in slot_status.values())
+    has_explicit_probable = any(
+        st in ("PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF") for st in slot_status.values()
+    )
     if not has_explicit_probable:
         original = dict(slot_status)
         for i in range(1, 49):
@@ -237,7 +242,7 @@ def build_full_day_timeline(
                 prev_off = (i > 1 and original[i - 1] in ("OFF", "CURRENT_OFF"))
                 next_off = (i < 48 and original[i + 1] in ("OFF", "CURRENT_OFF"))
                 if prev_off or next_off:
-                    slot_status[i] = "PROBABLE"
+                    slot_status[i] = "POSSIBLE_ON"
 
     raw_intervals = []
     for i in range(1, 49):
@@ -296,10 +301,8 @@ async def fetch_schedule_data() -> dict | None:
         return cached_schedule_data
 
 
-
-
-
 def parse_schedules(data: dict, user_queue: str) -> list[dict]:
+    global debug_logged
     queues_list = data.get("queues", [])
     times_list = data.get("times", [])
     active_raw = data.get("active", [])
@@ -313,6 +316,18 @@ def parse_schedules(data: dict, user_queue: str) -> list[dict]:
         queues_list = queues_list.get("data", [])
     if isinstance(times_list, dict):
         times_list = times_list.get("data", [])
+
+    if not debug_logged:
+        debug_logged = True
+        logger.info(f"DEBUG API queues={queues_list[:4]}")
+        logger.info(f"DEBUG API active count={len(active_list)}")
+        for idx, item in enumerate(active_list[:3]):
+            if isinstance(item, dict):
+                s_sample = item.get("series", [])[:3]
+                logger.info(
+                    f"DEBUG active[{idx}] from={item.get('from')} to={item.get('to')} "
+                    f"type={item.get('type')} series_len={len(item.get('series', []))} sample={s_sample}"
+                )
 
     time_map = {}
     for t in times_list:
@@ -425,7 +440,7 @@ def format_day_schedule(
             if n_start == "00:00" and n_st == last_st:
                 rows.append(f"   ↳ <i>до {n_end} завтра</i>")
 
-    lines.append("<blockquote>" + "\n".join(rows) + "</blockquote>")
+    lines.extend(rows)
     lines.append("")
 
     if off_mins > 0:
@@ -547,12 +562,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
 
 
-    today_data = parsed_days[0]
-    tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
-    msg = format_day_schedule(today_data, queue, "📅 Сегодня", tomorrow_data)
-    await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
-
-
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     users = load_users()
@@ -570,7 +579,8 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     parsed_days = parse_schedules(data, queue)
-    if not parsed_days:
+    today_data, tomorrow_data = get_today_and_tomorrow(parsed_days)
+    if not today_data:
         await update.message.reply_text(
             f"📅 График для очереди <b>{queue}</b> ещё не опубликован.",
             reply_markup=keyboard,
@@ -578,8 +588,6 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    today_data = parsed_days[0]
-    tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
     msg = format_day_schedule(today_data, queue, "📅 Сегодня", tomorrow_data)
     await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
 
@@ -605,6 +613,7 @@ async def cmd_tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     msg = format_day_schedule(tomorrow_data, queue, "📆 Завтра")
+    await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -640,15 +649,14 @@ async def handle_inline_schedule(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     parsed_days = parse_schedules(data, queue)
-    if not parsed_days:
+    today_data, tomorrow_data = get_today_and_tomorrow(parsed_days)
+    if not today_data:
         await query.message.reply_text(
             f"📅 График для очереди <b>{queue}</b> ещё не опубликован.",
             parse_mode="HTML",
         )
         return
 
-    today_data = parsed_days[0]
-    tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
     msg = format_day_schedule(today_data, queue, "📅 Сегодня", tomorrow_data)
 
     buttons = [[InlineKeyboardButton("💡 Вернуться к статусу сейчас", callback_data=f"show_now:{queue}")]]
@@ -676,11 +684,12 @@ async def handle_inline_tomorrow(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     parsed_days = parse_schedules(data, queue)
-    if len(parsed_days) < 2:
+    _, tomorrow_data = get_today_and_tomorrow(parsed_days)
+    if not tomorrow_data:
         await query.answer("График на завтра ещё не опубликован", show_alert=True)
         return
 
-    msg = format_day_schedule(parsed_days[1], queue, "📆 Завтра")
+    msg = format_day_schedule(tomorrow_data, queue, "📆 Завтра")
     buttons = [
         [InlineKeyboardButton("📅 Вернуться на сегодня", callback_data=f"show_sched:{queue}")],
         [InlineKeyboardButton("💡 Статус сейчас", callback_data=f"show_now:{queue}")],
@@ -744,7 +753,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<b>Цвета:</b>\n"
         "🟢 <b>Есть свет</b> — подача по графику\n"
         "🔴 <b>Света нет</b> — отключение\n"
-        "🟡 <b>Возможно</b> — ±30 мин на смену очередей\n\n"
+        "🟡 <b>Возможно</b> — ±30 мин на смену очередей\n"
+        "⚪️ <b>Отключение возможно</b> — вероятная зона\n\n"
         f"👨‍💻 Владелец: @{OWNER_USERNAME}"
     )
     await update.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
@@ -780,9 +790,9 @@ async def set_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     data = await fetch_schedule_data()
     if data:
         parsed_days = parse_schedules(data, queue)
-        if parsed_days:
-            tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
-            msg = format_day_schedule(parsed_days[0], queue, "📅 Сегодня", tomorrow_data)
+        today_data, tomorrow_data = get_today_and_tomorrow(parsed_days)
+        if today_data:
+            msg = format_day_schedule(today_data, queue, "📅 Сегодня", tomorrow_data)
             await update.message.reply_text(
                 f"✅ Выбрана очередь <b>{queue}</b>\n\n{msg}",
                 reply_markup=keyboard,
@@ -830,10 +840,10 @@ async def check_power_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         for chat_id, queue in users.items():
             try:
                 parsed_days = parse_schedules(data, queue)
-                if not parsed_days:
+                today_data, tomorrow_data = get_today_and_tomorrow(parsed_days)
+                if not today_data:
                     continue
-                tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
-                msg = format_day_schedule(parsed_days[0], queue, "🔄 Обновление графика!", tomorrow_data)
+                msg = format_day_schedule(today_data, queue, "🔄 Обновление графика!", tomorrow_data)
                 await context.bot.send_message(
                     chat_id=int(chat_id),
                     text=msg,
@@ -861,10 +871,10 @@ async def check_15min_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for chat_id, queue in users.items():
         try:
             parsed_days = parse_schedules(data, queue)
-            if not parsed_days:
+            today, _ = get_today_and_tomorrow(parsed_days)
+            if not today:
                 continue
 
-            today = parsed_days[0]
             timeline = today["timeline"]
 
             for idx, (start, end, st) in enumerate(timeline):
