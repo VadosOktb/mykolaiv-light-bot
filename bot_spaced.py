@@ -418,12 +418,14 @@ def format_day_schedule(
 
     for start, end, st in timeline:
         emoji, label = STATUS_LABELS.get(st, ("🟢", "Есть свет"))
-        if st in ("POSSIBLE_ON", "POSSIBLE_OFF"):
-            dur_str = ""
+        if st == "POSSIBLE_OFF":
+            rows.append(f"{emoji} <code>{start}–{end}</code> • Откл. возможно")
+        elif st == "POSSIBLE_ON":
+            rows.append(f"{emoji} <code>{start}–{end}</code>")
         else:
             dur = calc_duration_short(start, end)
             dur_str = f" <i>({dur})</i>" if dur else ""
-        rows.append(f"{emoji} <code>{start}–{end}</code> • {label}{dur_str}")
+            rows.append(f"{emoji} <code>{start}–{end}</code>{dur_str}")
 
         if st in ("OFF", "CURRENT_OFF"):
             sh, sm = map(int, start.split(":"))
