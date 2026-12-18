@@ -317,20 +317,10 @@ def parse_schedules(data: dict, user_queue: str) -> list[dict]:
     if isinstance(times_list, dict):
         times_list = times_list.get("data", [])
 
-    logger.info(f"RAW_ACTIVE: {str(active_list)[:800]}")
-    logger.info(f"RAW_QUEUES: {str(queues_list)[:400]}")
-
     if not debug_logged:
         debug_logged = True
-        logger.info(f"DEBUG API queues={queues_list[:4]}")
-        logger.info(f"DEBUG API active count={len(active_list)}")
-        for idx, item in enumerate(active_list[:3]):
-            if isinstance(item, dict):
-                s_sample = item.get("series", [])[:3]
-                logger.info(
-                    f"DEBUG active[{idx}] from={item.get('from')} to={item.get('to')} "
-                    f"type={item.get('type')} series_len={len(item.get('series', []))} sample={s_sample}"
-                )
+        logger.info(f"RAW_ACTIVE: {str(active_list)[:800]}")
+        logger.info(f"RAW_QUEUES: {str(queues_list)[:400]}")
 
     time_map = {}
     for t in times_list:
@@ -835,6 +825,7 @@ async def check_power_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if current_hash != last_schedule_hash:
         if last_schedule_hash is None:
             last_schedule_hash = current_hash
+            parse_schedules(data, DEFAULT_QUEUE)
             logger.info("Начальный график успешно загружен и сохранён.")
             return
 
