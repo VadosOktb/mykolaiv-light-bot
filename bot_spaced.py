@@ -78,9 +78,10 @@ QUEUES_MENU = [
 
 STATUS_LABELS = {
     "ON": ("🟢", "Есть свет"),
-    "OFF": ("🔴", "Света нет"),
-    "CURRENT_OFF": ("🔴", "Света нет"),
-    "PROBABLE": ("🟡", "Возможно отключение"),
+    "OFF": ("🔴", "Света нет (плановое)"),
+    "CURRENT_OFF": ("🔴", "Света нет (актуальное)"),
+    "POSSIBLE_ON": ("🟡", "Электроснабжение возможно"),
+    "POSSIBLE_OFF": ("⚪️", "Отключение возможно"),
 }
 
 last_schedule_hash = None
@@ -156,34 +157,35 @@ def slot_id_to_range(slot_id: int) -> tuple[str, str]:
     return start_str, end_str
 
 
-def map_api_status(raw_type: str) -> str:
-    st = str(raw_type or "").upper().strip()
-    if not st or st in ("ON", "CONNECTED", "LIGHT", "0"):
-        return "ON"
-    if (
-        st in ("PROBABLE_OFF", "MAYBE", "POSSIBLE", "POSSIBLE_ON", "PROBABLY_ON", "SWITCHING", "2")
-        or "PROB" in st
-        or "POSS" in st
-        or "MAYBE" in st
-    ):
-        return "PROBABLE"
-    if (
-        st in ("OFF", "OUTAGE", "DISCONNECTED", "PLANNED_OFF", "SCHEDULED", "1")
-        or "OUTAGE" in st
-        or "OFF" in st
-        or "DISCONN" in st
-    ):
-        return "OFF"
-    if (
-        st in ("ACTIVE_OFF", "EMERGENCY", "CURRENT", "ACTUAL_OFF", "3")
-        or "EMERG" in st
-        or "ACTUAL" in st
-        or "CURR" in st
-    ):
-        return "CURRENT_OFF"
+def map_api_status(item: dict | str) -> str:
+    # Если передан словарь слота целиком — проверяем все возможные ключи
+    if isinstance(item, dict):
+        raw_type = (
+            item.get("type")
+            or item.get("status")
+            or item.get("outage_type_id")
+            or item.get("state")
+            or ""
+        )
+    else:
+        raw_type = item
 
-    logger.warning(f"Неизвестный статус из API: {raw_type!r}")
-    return "OFF"
+    st = str(raw_type or "").upper().strip()
+
+    if st in ("ON", "CONNECTED", "LIGHT", "0"):
+        return "ON"
+    if st in ("OFF", "DISCONNECTED", "PLANNED_OFF", "SCHEDULED", "OUTAGE", "1"):
+        return "OFF"
+    if st in ("ACTIVE_OFF", "EMERGENCY", "CURRENT", "CURRENT_OFF", "ACTUAL_OFF", "3"):
+        return "CURRENT_OFF"
+    if st in ("PROBABLY_ON", "POSSIBLE_ON", "SWITCHING", "2"):
+        return "POSSIBLE_ON"
+    if st in ("PROBABLE_OFF", "POSSIBLE_OFF", "MAYBE", "POSSIBLE", "PROBABLE", "4", "5"):
+        return "POSSIBLE_OFF"
+
+    if st:
+        logger.warning(f"Неизвестный статус из API: {raw_type!r} (item={item})")
+    return "ON"
 
 
 def resolve_queue_id(queues_list: list, series: list, user_queue: str) -> int | None:
@@ -225,7 +227,7 @@ def build_full_day_timeline(
             if item.get("outage_queue_id") == target_queue_id:
                 ts_id = item.get("time_series_id")
                 if isinstance(ts_id, int) and 1 <= ts_id <= 48:
-                    slot_status[ts_id] = map_api_status(item.get("type", ""))
+                    slot_status[ts_id] = map_api_status(item)
 
     has_explicit_probable = any(st == "PROBABLE" for st in slot_status.values())
     if not has_explicit_probable:
@@ -403,7 +405,7 @@ def format_day_schedule(
 
     for start, end, st in timeline:
         emoji, label = STATUS_LABELS.get(st, ("🟢", "Есть свет"))
-        if st == "PROBABLE":
+        if st in ("PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF"):
             dur_str = ""
         else:
             dur = calc_duration_short(start, end)
@@ -439,13 +441,13 @@ def build_status_card(parsed_days: list[dict], user_queue: str) -> tuple[str, In
         [InlineKeyboardButton(f"📅 Черга {user_queue}", callback_data=f"show_sched:{user_queue}")]
     ])
 
-    if not parsed_days:
+    today, _ = get_today_and_tomorrow(parsed_days)
+    if not today:
         return f"🔌 Черга: <b>{user_queue}</b>\n\nДанные сейчас недоступны.", inline_kb
 
     now_kyiv = get_kyiv_now()
     now_str = now_kyiv.strftime("%H:%M")
 
-    today = parsed_days[0]
     timeline = today["timeline"]
 
     current_idx = None
@@ -460,7 +462,7 @@ def build_status_card(parsed_days: list[dict], user_queue: str) -> tuple[str, In
     c_start, c_end, c_st = timeline[current_idx]
 
     until_time = c_end
-    if c_st in ("ON", "PROBABLE"):
+    if c_st in ("ON", "PROBABLE", "POSSIBLE_ON", "POSSIBLE_OFF"):
         for j in range(current_idx + 1, len(timeline)):
             n_start, n_end, n_st = timeline[j]
             if n_st in ("OFF", "CURRENT_OFF"):
@@ -477,8 +479,10 @@ def build_status_card(parsed_days: list[dict], user_queue: str) -> tuple[str, In
 
     if c_st == "ON":
         status_line = f"🟢 <b>{user_queue}:</b> Электроснабжение есть до {until_time}"
-    elif c_st == "PROBABLE":
+    elif c_st in ("PROBABLE", "POSSIBLE_ON"):
         status_line = f"🟡 <b>{user_queue}:</b> Электроснабжение возможно до {until_time}"
+    elif c_st == "POSSIBLE_OFF":
+        status_line = f"⚪️ <b>{user_queue}:</b> Отключение возможно до {until_time}"
     else:
         status_line = f"🔴 <b>{user_queue}:</b> Отключение света до {until_time}"
 
@@ -530,13 +534,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     parsed_days = parse_schedules(data, queue)
-    if not parsed_days:
+    today_data, tomorrow_data = get_today_and_tomorrow(parsed_days)
+    if not today_data:
         await update.message.reply_text(
             f"📅 График для очереди <b>{queue}</b> ещё не опубликован.",
             reply_markup=keyboard,
             parse_mode="HTML",
         )
         return
+
+    msg = format_day_schedule(today_data, queue, "📅 Сегодня", tomorrow_data)
+    await update.message.reply_text(msg, reply_markup=keyboard, parse_mode="HTML")
+
 
     today_data = parsed_days[0]
     tomorrow_data = parsed_days[1] if len(parsed_days) > 1 else None
