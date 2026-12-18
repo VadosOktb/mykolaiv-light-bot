@@ -317,6 +317,9 @@ def parse_schedules(data: dict, user_queue: str) -> list[dict]:
     if isinstance(times_list, dict):
         times_list = times_list.get("data", [])
 
+    logger.info(f"RAW_ACTIVE: {str(active_list)[:800]}")
+    logger.info(f"RAW_QUEUES: {str(queues_list)[:400]}")
+
     if not debug_logged:
         debug_logged = True
         logger.info(f"DEBUG API queues={queues_list[:4]}")
