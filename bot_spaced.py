@@ -368,6 +368,11 @@ def get_today_and_tomorrow(parsed_days: list[dict]) -> tuple[dict | None, dict |
 
 
 def format_minutes(total_mins: int) -> str:
+    if total_mins <= 0:
+        return ""
+
+
+def format_minutes(total_mins: int) -> str:
 
 
 def format_minutes(total_mins: int) -> str:
